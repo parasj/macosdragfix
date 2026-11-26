@@ -1,0 +1,82 @@
+#!/bin/bash
+set -euo pipefail
+label=it.m6i.macosdragfix
+domain="gui/$(id -u)"
+dir="$HOME/Library/Application Support/macosdragfix"
+agent="$HOME/Library/LaunchAgents/$label.plist"
+log="$HOME/Library/Logs/macosdragfix.log"
+bin="$dir/macosdragfix"
+here="$(cd "$(dirname "$0")" && pwd -P)"
+
+stop_agent() {
+  if launchctl print "$domain/$label" >/dev/null 2>&1; then
+    launchctl bootout "$domain/$label"
+  fi
+}
+
+start_agent() {
+  # kickstart also works after a successful exit on an unapproved OS build.
+  if launchctl print "$domain/$label" >/dev/null 2>&1; then
+    launchctl kickstart -k "$domain/$label"
+  else
+    launchctl bootstrap "$domain" "$agent"
+  fi
+}
+
+case "${1:-help}" in
+  install)
+    source_bin="$here/macosdragfix"
+    [[ -x "$source_bin" ]] || source_bin="$here/build/macosdragfix"
+    [[ -x "$source_bin" && -f "$here/$label.plist" ]] || { echo "Run install from an extracted release or run make first." >&2; exit 1; }
+    codesign --verify --strict "$source_bin"
+    mkdir -p "$dir" "$(dirname "$agent")" "$(dirname "$log")"
+    stage="$(mktemp -d "$dir/install.XXXXXX")"
+    trap 'rm -rf "$stage"' EXIT
+    install -m 755 "$source_bin" "$stage/macosdragfix"
+    install -m 755 "$here/dragfixctl" "$stage/dragfixctl"
+    cp "$here/$label.plist" "$stage/agent.plist"
+    plutil -replace ProgramArguments.0 -string "$bin" "$stage/agent.plist"
+    plutil -replace StandardErrorPath -string "$log" "$stage/agent.plist"
+    plutil -lint "$stage/agent.plist"
+    stop_agent
+    mv -f "$stage/macosdragfix" "$bin"
+    mv -f "$stage/dragfixctl" "$dir/dragfixctl"
+    mv -f "$stage/agent.plist" "$agent"
+    "$bin" --enable
+    start_agent
+    echo "Installed. Check status with \"$dir/dragfixctl\" status."
+    ;;
+  enable)
+    [[ -x "$bin" && -f "$agent" ]] || { echo "Run dragfixctl install first." >&2; exit 1; }
+    "$bin" --enable
+    start_agent
+    ;;
+  status)
+    [[ -x "$bin" ]] || { echo "Not installed"; exit 0; }
+    "$bin" --status
+    if state="$(launchctl print "$domain/$label" 2>/dev/null)"; then
+      awk '/^[[:space:]]*state = / { print "Login agent: " $3; exit }' <<<"$state"
+    else
+      echo "Login agent: unloaded"
+    fi
+    ;;
+  disable|uninstall)
+    rm -f "$dir/enabled-build"
+    stop_agent
+    if [[ "$1" == uninstall ]]; then
+      rm -f "$agent" "$bin" "$dir/dragfixctl"
+      # A foreground process can still hold instance.lock until its next approval check.
+      if [[ -e "$dir/instance.lock" ]]; then
+        /usr/sbin/lsof -t "$dir/instance.lock" >/dev/null 2>&1 || rm -f "$dir/instance.lock"
+      fi
+      rmdir "$dir" 2>/dev/null || true
+      echo "Uninstalled. Your per-app rules and log are preserved."
+    else
+      echo "Disabled. Use dragfixctl enable to resume."
+    fi
+    ;;
+  help|--help|-h)
+    echo "Usage: dragfixctl install|enable|status|disable|uninstall"
+    ;;
+  *) echo "Unknown command: $1" >&2; exit 2 ;;
+esac

@@ -3,14 +3,8 @@
 <plist version="1.0">
 <dict>
   <key>Label</key><string>it.m6i.macosdragfix</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/Users/magnum/projects/macosdragfix/macosdragfix</string>
-    <string>--xoffset</string><string>10</string>
-    <string>--yoffset</string><string>8</string>
-  </array>
+  <key>ProgramArguments</key><array><string>MACOSDRAGFIX_EXECUTABLE</string></array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardErrorPath</key><string>/tmp/macosdragfix.log</string>
+  <key>StandardErrorPath</key><string>MACOSDRAGFIX_LOG</string>
 </dict>
 </plist>

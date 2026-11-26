@@ -1,52 +1,14 @@
-// macosdragfix — move a window by dragging its title band, with no modifiers.
-// Workaround for the title-bar drag bug on macOS 27 beta (moves via AX).
-// Active zone (relative to the window): x in [xoffset, width-xoffset], y in [yoffset, band].
-// Leaves the top edge (yoffset) and the corners/sides (xoffset) free for resize.
-// A plain click goes to the app. Over buttons, tabs, and fields it stays out,
-// including when the hit is a label inside that control.
-// ~/.macosdragfix.yml lists extra exclusion areas per app (created if missing).
-//
-// Usage: macosdragfix [--xoffset N] [--yoffset N] [--band N] [--mod ctrl+cmd]
-//   -x/--xoffset  px to keep clear on the left and right   (default 10)
-//   -y/--yoffset  px to keep clear from the top edge       (default 8)
-//   -b/--band     title-band height from the top edge      (default 34)
-//   -m/--mod      required modifier, e.g. ctrl+cmd         (default none)
-// Env fallback: MACOSDRAGFIX_XOFFSET, MACOSDRAGFIX_YOFFSET, MACOSDRAGFIX_BAND, MACOSDRAGFIX_MOD.
-import Foundation
+import AppKit
 import ApplicationServices
-import CoreGraphics
-
-let env = ProcessInfo.processInfo.environment
-var xoffset = CGFloat(env["MACOSDRAGFIX_XOFFSET"].flatMap { Double($0) } ?? 10)
-var yoffset = CGFloat(env["MACOSDRAGFIX_YOFFSET"].flatMap { Double($0) } ?? 8)
-var band    = CGFloat(env["MACOSDRAGFIX_BAND"].flatMap { Double($0) } ?? 34)
-var modStr  = (env["MACOSDRAGFIX_MOD"] ?? "").lowercased()
-
-do {
-  let a = Array(CommandLine.arguments.dropFirst()); var i = 0
-  func val() -> String? { i + 1 < a.count ? a[i+1] : nil }
-  while i < a.count {
-    switch a[i] {
-    case "--xoffset","-x": if let v = val(), let d = Double(v) { xoffset = CGFloat(d) }; i += 1
-    case "--yoffset","-y": if let v = val(), let d = Double(v) { yoffset = CGFloat(d) }; i += 1
-    case "--band","-b":    if let v = val(), let d = Double(v) { band = CGFloat(d) }; i += 1
-    case "--mod","-m":     if let v = val() { modStr = v.lowercased() }; i += 1
-    default: break
-    }
-    i += 1
-  }
-}
-let threshold: CGFloat = 4
+import Foundation
 
 let interactiveRoles: Set<String> = [
   "AXButton","AXMenuButton","AXPopUpButton","AXRadioButton","AXCheckBox",
   "AXTextField","AXTextArea","AXSlider","AXComboBox","AXLink","AXStepper",
   "AXDisclosureTriangle","AXSegmentedControl","AXSearchField","AXMenuItem",
-  "AXTabButton","AXTab","AXPageTab"
+  "AXTabButton","AXTab","AXPageTab","AXSwitch","AXColorWell","AXIncrementor",
+  "AXScrollBar","AXSplitGroupHandle","AXSplitter","AXHandle","AXMenuBarItem"
 ]
-
-@_silgen_name("proc_pidpath")
-func proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ buffersize: UInt32) -> Int32
 
 struct ExcludeArea {
   var name = ""
@@ -95,10 +57,6 @@ let defaultConfig = """
 # only for a control Accessibility does not report.
 """
 
-var appRules: [AppRule] = []
-var configMtime: Date?
-var idCache: [pid_t: (name: String, bundle: String)] = [:]
-
 func unquote(_ s: String) -> String {
   if s.count >= 2, let a = s.first, let b = s.last,
      (a == "\"" && b == "\"") || (a == "'" && b == "'") {
@@ -114,7 +72,7 @@ func splitKV(_ s: String) -> (String, String)? {
 }
 func applyArea(_ area: inout ExcludeArea, _ k: String, _ v: String) {
   if k == "name" { area.name = unquote(v); return }
-  guard let n = Double(v) else { return }
+  guard let n = Double(v), n.isFinite, n >= 0 else { return }
   switch k {
   case "x": area.x = CGFloat(n)
   case "y": area.y = CGFloat(n)
@@ -148,9 +106,9 @@ func parseConfig(_ text: String) -> [AppRule] {
       inExclude = false
       switch k {
       case "bundle": apps[i].bundle = unquote(v)
-      case "xoffset": if let n = Double(v) { apps[i].xoffset = CGFloat(n) }
-      case "yoffset": if let n = Double(v) { apps[i].yoffset = CGFloat(n) }
-      case "band": if let n = Double(v) { apps[i].band = CGFloat(n) }
+      case "xoffset": if let n = Double(v), n.isFinite, n >= 0 { apps[i].xoffset = CGFloat(n) }
+      case "yoffset": if let n = Double(v), n.isFinite, n >= 0 { apps[i].yoffset = CGFloat(n) }
+      case "band": if let n = Double(v), n.isFinite, n >= 0 { apps[i].band = CGFloat(n) }
       default: break
       }
       continue
@@ -169,288 +127,468 @@ func parseConfig(_ text: String) -> [AppRule] {
   }
   return apps
 }
-func loadConfigIfChanged() {
-  let fm = FileManager.default
-  if !fm.fileExists(atPath: configPath) {
-    do {
-      try defaultConfig.write(toFile: configPath, atomically: true, encoding: .utf8)
-      FileHandle.standardError.write("macosdragfix: wrote \(configPath)\n".data(using: .utf8)!)
-    } catch {
-      FileHandle.standardError.write("macosdragfix: could not write \(configPath): \(error)\n".data(using: .utf8)!)
+
+// Only the classification queue accesses this cache.
+final class Rules {
+  private var modified: Date?
+  private var rules = parseConfig(defaultConfig)
+
+  func current() -> [AppRule] {
+    let file = URL(fileURLWithPath: configPath)
+    let stamp = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    if modified != stamp {
+      if let text = try? String(contentsOf: file, encoding: .utf8) {
+        rules = parseConfig(text)
+        modified = stamp
+      } else if stamp == nil {
+        rules = parseConfig(defaultConfig)
+        modified = nil
+      }
     }
+    return rules
   }
-  let mtime = (try? fm.attributesOfItem(atPath: configPath)[.modificationDate]) as? Date
-  if mtime == configMtime { return }
-  configMtime = mtime
-  let text = (try? String(contentsOfFile: configPath, encoding: .utf8)) ?? ""
-  appRules = parseConfig(text)
 }
-func appIdentity(_ e: AXUIElement) -> (name: String, bundle: String) {
-  var pid: pid_t = 0
-  AXUIElementGetPid(e, &pid)
-  if let hit = idCache[pid] { return hit }
-  var buf = [CChar](repeating: 0, count: 4096)
-  var name = ""
-  var bundle = ""
-  if proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 {
-    var url = URL(fileURLWithPath: String(cString: buf))
-    while url.path != "/" {
-      if url.pathExtension == "app" {
-        name = url.deletingPathExtension().lastPathComponent
-        let info = url.appendingPathComponent("Contents/Info.plist")
-        if let data = try? Data(contentsOf: info),
-           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
-          bundle = plist["CFBundleIdentifier"] as? String ?? ""
-          if let n = plist["CFBundleName"] as? String, !n.isEmpty { name = n }
+
+struct UsageError: Error, CustomStringConvertible {
+  var description: String
+  init(_ description: String) { self.description = description }
+}
+
+struct Options {
+  var x: CGFloat = 10
+  var y: CGFloat = 8
+  var band: CGFloat = 34
+  var flags: CGEventFlags = []
+  var command = "run"
+
+  init(_ args: [String], env: [String: String] = ProcessInfo.processInfo.environment) throws {
+    var values = ["xoffset": env["MACOSDRAGFIX_XOFFSET"] ?? "10",
+                  "yoffset": env["MACOSDRAGFIX_YOFFSET"] ?? "8",
+                  "band": env["MACOSDRAGFIX_BAND"] ?? "34",
+                  "mod": env["MACOSDRAGFIX_MOD"] ?? ""]
+    let names = ["-x":"xoffset", "--xoffset":"xoffset", "-y":"yoffset", "--yoffset":"yoffset",
+                 "-b":"band", "--band":"band", "-m":"mod", "--mod":"mod"]
+    var it = args.makeIterator()
+    while let arg = it.next() {
+      if let key = names[arg], let value = it.next() {
+        values[key] = value
+      } else if ["--enable", "--status", "--dump-config", "--help", "--version"].contains(arg), command == "run" {
+        command = String(arg.dropFirst(2))
+      } else {
+        throw UsageError("unknown or incomplete option \(arg) (try --help)")
+      }
+    }
+    func number(_ key: String) throws -> CGFloat {
+      guard let value = Double(values[key] ?? ""), value.isFinite, value >= 0 else {
+        throw UsageError("\(key) must be a finite, nonnegative number")
+      }
+      return CGFloat(value)
+    }
+    x = try number("xoffset")
+    y = try number("yoffset")
+    band = try number("band")
+    if let mods = values["mod"], !mods.isEmpty {
+      for token in mods.lowercased().components(separatedBy: "+") {
+        switch token {
+        case "ctrl", "control": flags.insert(.maskControl)
+        case "cmd", "command": flags.insert(.maskCommand)
+        case "opt", "alt", "option": flags.insert(.maskAlternate)
+        case "shift": flags.insert(.maskShift)
+        default: throw UsageError("unknown modifier '\(token)'")
         }
-        break
-      }
-      url.deleteLastPathComponent()
-    }
-  }
-  let pair = (name, bundle)
-  idCache[pid] = pair
-  return pair
-}
-func ruleFor(_ id: (name: String, bundle: String)) -> AppRule? {
-  for r in appRules {
-    if !r.bundle.isEmpty && r.bundle.caseInsensitiveCompare(id.bundle) == .orderedSame { return r }
-    if r.name.caseInsensitiveCompare(id.name) == .orderedSame { return r }
-  }
-  return nil
-}
-
-func role(_ e: AXUIElement) -> String? {
-  var v: CFTypeRef?
-  if AXUIElementCopyAttributeValue(e, kAXRoleAttribute as CFString, &v) == .success { return v as? String }
-  return nil
-}
-func subrole(_ e: AXUIElement) -> String? {
-  var v: CFTypeRef?
-  if AXUIElementCopyAttributeValue(e, kAXSubroleAttribute as CFString, &v) == .success { return v as? String }
-  return nil
-}
-func parent(_ e: AXUIElement) -> AXUIElement? {
-  var v: CFTypeRef?
-  if AXUIElementCopyAttributeValue(e, kAXParentAttribute as CFString, &v) == .success,
-     let p = v, CFGetTypeID(p) == AXUIElementGetTypeID() { return (p as! AXUIElement) }
-  return nil
-}
-func yieldsToApp(_ start: AXUIElement) -> Bool {
-  var e = start
-  for _ in 0..<12 {
-    if let r = role(e) {
-      if r == "AXWindow" || r == "AXApplication" { return false }
-      if interactiveRoles.contains(r) { return true }
-    }
-    if let s = subrole(e), interactiveRoles.contains(s) { return true }
-    guard let p = parent(e) else { return false }
-    e = p
-  }
-  return false
-}
-func children(_ e: AXUIElement) -> [AXUIElement] {
-  var v: CFTypeRef?
-  guard AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &v) == .success, let v else { return [] }
-  if let a = v as? [AXUIElement], !a.isEmpty { return a }
-  guard CFGetTypeID(v) == CFArrayGetTypeID() else { return [] }
-  let arr = v as! CFArray
-  var out: [AXUIElement] = []
-  for i in 0..<CFArrayGetCount(arr) {
-    if let p = CFArrayGetValueAtIndex(arr, i) {
-      out.append(Unmanaged<AXUIElement>.fromOpaque(p).takeUnretainedValue())
-    }
-  }
-  return out
-}
-func isChrome(_ id: (name: String, bundle: String)) -> Bool {
-  if id.bundle.hasPrefix("com.google.Chrome") { return true }
-  return id.name.caseInsensitiveCompare("Google Chrome") == .orderedSame
-}
-// Real tab and button frames in the title band. The tab strip group itself is
-// wider than a tab, so the empty gap after the last tab stays draggable and
-// follows how many tabs are open. Chrome nests the radios several groups deep.
-func chromeOccupied(_ window: AXUIElement, _ origin: CGPoint, _ size: CGSize, _ bandH: CGFloat) -> [CGRect] {
-  AXUIElementSetMessagingTimeout(window, 0.4)
-  var rects: [CGRect] = []
-  var queue: [(AXUIElement, Int)] = [(window, 0)]
-  var qi = 0
-  var seen = 0
-  let maxW = min(380, max(120, size.width * 0.7))
-  while qi < queue.count && seen < 200 && rects.count < 64 {
-    let (e, depth) = queue[qi]
-    qi += 1
-    seen += 1
-    if depth > 12 { continue }
-    let r = role(e) ?? ""
-    if r == "AXWebArea" || r == "AXTextArea" { continue }
-    var below = false
-    if let (p, s) = frame(e), s.width > 1, s.height > 1 {
-      let relY = p.y - origin.y
-      if relY > bandH + 4 { below = true }
-      let inBand = relY + s.height > 0 && relY < bandH + 12
-      let tab = r == "AXRadioButton" || r == "AXTab" || r == "AXTabButton" || r == "AXPageTab" || r == "AXTabGroup"
-      let button = r == "AXButton" || r == "AXPopUpButton" || r == "AXMenuButton"
-      if inBand && (tab || button) && s.height < bandH + 30 && s.width < maxW {
-        rects.append(CGRect(x: p.x - 2, y: p.y - 2, width: s.width + 4, height: s.height + 4))
-        continue
       }
     }
-    if below || depth >= 12 { continue }
-    for c in children(e) { queue.append((c, depth + 1)) }
   }
-  return rects
+
+  func contains(_ point: CGPoint, in frame: CGRect, rule: AppRule?) -> Bool {
+    let dx = point.x - frame.minX, dy = point.y - frame.minY
+    let edge = rule?.xoffset ?? x
+    return dx >= edge && dx <= frame.width - edge && dy >= (rule?.yoffset ?? y)
+      && dy <= min(frame.height, rule?.band ?? band)
+      && !(rule?.exclude.contains { $0.contains(CGPoint(x: dx, y: dy), frame.size) } ?? false)
+  }
 }
-func hit(_ p: CGPoint) -> AXUIElement? {
-  var e: AXUIElement?
-  if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &e) == .success { return e }
+
+func logMessage(_ message: String) {
+  FileHandle.standardError.write(Data("macosdragfix: \(message)\n".utf8))
+}
+
+struct BuildApproval {
+  let file: URL
+  init(directory: URL = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/macosdragfix")) {
+    file = directory.appendingPathComponent("enabled-build")
+  }
+  func read() -> String? {
+    (try? String(contentsOf: file, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  func allows(_ build: String?) -> Bool {
+    guard let build, !build.isEmpty else { return false }
+    return read() == build
+  }
+  func enable(_ build: String?) throws {
+    guard let build, !build.isEmpty else { throw UsageError("unable to read kern.osversion") }
+    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try (build + "\n").write(to: file, atomically: true, encoding: .utf8)
+  }
+}
+
+func currentBuild() -> String? {
+  var buffer = [CChar](repeating: 0, count: 128)
+  var size = buffer.count
+  guard sysctlbyname("kern.osversion", &buffer, &size, nil, 0) == 0, size > 1 else { return nil }
+  return String(decoding: buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+}
+
+// A worker can have one request in flight and one waiting. New input replaces
+// the waiting request. The lock is never held over Accessibility IPC.
+final class LatestWorker: @unchecked Sendable {
+  let queue: DispatchQueue
+  private let lock = NSLock()
+  private var pending: (@Sendable () -> Void)?
+  private var running = false
+
+  init(_ label: String) { queue = DispatchQueue(label: label, qos: .userInteractive) }
+
+  func submit(_ work: @escaping @Sendable () -> Void) {
+    let start = lock.withLock {
+      pending = work
+      if running { return false }
+      running = true
+      return true
+    }
+    if start { queue.async { self.drain() } }
+  }
+  private func drain() {
+    while true {
+      let work = lock.withLock {
+        let next = pending
+        pending = nil
+        if next == nil { running = false }
+        return next
+      }
+      guard let work else { return }
+      work()
+    }
+  }
+}
+
+final class Generation: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: UInt64 = 0
+  func advance() -> UInt64 { lock.withLock { value &+= 1; return value } }
+  func matches(_ id: UInt64) -> Bool { lock.withLock { id == value } }
+}
+
+// All gesture transitions occur on the main run loop. A native drag that
+// crossed the threshold before classification keeps ownership until mouse-up.
+struct Gesture<Window> {
+  var id: UInt64 = 0
+  private var down: CGPoint?
+  private var target: (Window, CGPoint)?
+  private(set) var moving = false
+
+  mutating func begin(_ point: CGPoint, id: UInt64) {
+    self = Self()
+    self.id = id
+    down = point
+  }
+  mutating func arm(_ window: Window, origin: CGPoint, id: UInt64) {
+    if self.id == id && down != nil { target = (window, origin) }
+  }
+  mutating func drag(_ point: CGPoint) -> (Window, CGPoint)? {
+    guard let down else { return nil }
+    let dx = point.x - down.x, dy = point.y - down.y
+    guard moving || abs(dx) + abs(dy) > 4 else { return nil }
+    guard let (window, origin) = target else { self.down = nil; return nil }
+    moving = true
+    return (window, CGPoint(x: origin.x + dx, y: origin.y + dy))
+  }
+  mutating func end(_ point: CGPoint) -> (Window, CGPoint)? {
+    let last = moving ? drag(point) : nil
+    self = Self()
+    return last
+  }
+}
+
+private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+  var value: CFTypeRef?
+  guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+  return value
+}
+
+private func geometry<T>(_ element: AXUIElement, _ name: String, _ type: AXValueType, _ initial: T) -> T? {
+  guard let value = attribute(element, name), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+  let ax = value as! AXValue
+  var result = initial
+  guard AXValueGetType(ax) == type,
+        withUnsafeMutablePointer(to: &result, { AXValueGetValue(ax, type, $0) }) else { return nil }
+  return result
+}
+
+private func position(_ w: AXUIElement) -> CGPoint? {
+  geometry(w, kAXPositionAttribute, .cgPoint, CGPoint.zero)
+}
+private func frame(_ e: AXUIElement) -> CGRect? {
+  guard let p = position(e), let s = geometry(e, kAXSizeAttribute, .cgSize, CGSize.zero),
+        p.x.isFinite, p.y.isFinite, s.width.isFinite, s.height.isFinite, s.width > 0, s.height > 0 else { return nil }
+  return CGRect(origin: p, size: s)
+}
+
+private func move(_ w: AXUIElement, to point: CGPoint) -> Bool {
+  var p = point
+  guard let value = AXValueCreate(.cgPoint, &p) else { return false }
+  return AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, value) == .success
+}
+
+// AX references may be passed between workers. Each individual write is
+// serialized by the mover and all other stored properties are immutable.
+struct Target: @unchecked Sendable {
+  let window: AXUIElement
+  let origin: CGPoint
+  let chrome: Bool
+}
+
+private func rolePair(_ element: AXUIElement) -> (String, String)? {
+  var results: CFArray?
+  let names = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
+  guard AXUIElementCopyMultipleAttributeValues(element, names, [], &results) == .success,
+        let values = results as? [AnyObject], values.count == 2, let role = values[0] as? String else { return nil }
+  return (role, values[1] as? String ?? "")
+}
+
+private func containingWindow(_ start: AXUIElement, valid: () -> Bool) -> AXUIElement? {
+  var node = start
+  for _ in 0..<24 {
+    guard valid(), let (role, subrole) = rolePair(node),
+          !interactiveRoles.contains(role), !interactiveRoles.contains(subrole),
+          role != "AXWebArea" else { return nil }
+    if role == kAXWindowRole { return node }
+    guard let p = attribute(node, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { return nil }
+    node = p as! AXUIElement
+  }
   return nil
 }
-func climbToWindow(_ start: AXUIElement) -> AXUIElement? {
-  var e = start
-  for _ in 0..<15 {
-    if let r = role(e), r == (kAXWindowRole as String) { return e }
-    var wv: CFTypeRef?
-    if AXUIElementCopyAttributeValue(e, kAXWindowAttribute as CFString, &wv) == .success,
-       let w = wv, CFGetTypeID(w) == AXUIElementGetTypeID() { return (w as! AXUIElement) }
-    var pv: CFTypeRef?
-    if AXUIElementCopyAttributeValue(e, kAXParentAttribute as CFString, &pv) == .success,
-       let p = pv, CFGetTypeID(p) == AXUIElementGetTypeID() { e = (p as! AXUIElement) } else { break }
-  }
-  return nil
-}
-func frame(_ w: AXUIElement) -> (CGPoint, CGSize)? {
-  var pv: CFTypeRef?; var sv: CFTypeRef?
-  guard AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &pv) == .success,
-        AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &sv) == .success else { return nil }
-  var p = CGPoint.zero; var s = CGSize.zero
-  AXValueGetValue(pv as! AXValue, .cgPoint, &p); AXValueGetValue(sv as! AXValue, .cgSize, &s)
-  return (p, s)
-}
-func setPos(_ w: AXUIElement, _ p: CGPoint) {
-  var pt = p
-  if let v = AXValueCreate(.cgPoint, &pt) { AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, v) }
-}
-func modOK(_ f: CGEventFlags) -> Bool {
-  if modStr.isEmpty { return true }
-  var ok = true
-  if modStr.contains("ctrl")  { ok = ok && f.contains(.maskControl) }
-  if modStr.contains("cmd")   { ok = ok && f.contains(.maskCommand) }
-  if modStr.contains("alt") || modStr.contains("opt") { ok = ok && f.contains(.maskAlternate) }
-  if modStr.contains("shift") { ok = ok && f.contains(.maskShift) }
-  return ok
+
+// Scan only branches that could contain this pointer. No geometry survives
+// a click, a tab layout change, a display change, or a switch of windows.
+private func children(_ node: AXUIElement) -> [AXUIElement]? {
+  var raw: CFTypeRef?
+  let error = AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &raw)
+  if error == .noValue || error == .attributeUnsupported { return [] }
+  guard error == .success else { return nil }
+  return raw as? [AXUIElement]
 }
 
-var candidate = false, moving = false
-var win: AXUIElement?
-var winStart = CGPoint.zero, mouseStart = CGPoint.zero
-var tapPort: CFMachPort?
-
-// AX position updates are synchronous in the target app. Chrome on an external
-// display often answers slower than the mouse event rate; doing that work inside
-// the event tap stalls the pointer. Apply only the newest point, off the tap.
-let moveQueue = DispatchQueue(label: "it.m6i.macosdragfix.move", qos: .userInteractive)
-let moveLock = NSLock()
-var pendingWin: AXUIElement?
-var pendingPos: CGPoint?
-var moveBusy = false
-
-func requestMove(_ w: AXUIElement, _ p: CGPoint) {
-  moveLock.lock()
-  pendingWin = w
-  pendingPos = p
-  let start = !moveBusy
-  if start { moveBusy = true }
-  moveLock.unlock()
-  if start { moveQueue.async { drainMoves() } }
-}
-
-func drainMoves() {
-  while true {
-    moveLock.lock()
-    guard let w = pendingWin, let p = pendingPos else {
-      moveBusy = false
-      moveLock.unlock()
-      return
+func chromeGap<Node>(_ window: Node, point: CGPoint, valid: () -> Bool,
+                     roleOf: (Node) -> String?, boundsOf: (Node) -> CGRect?,
+                     childrenOf: (Node) -> [Node]?) -> Bool {
+  var nodes = [(window, 0)]
+  var visited = 0
+  while let (node, depth) = nodes.popLast() {
+    visited += 1
+    guard valid(), visited <= 200, depth <= 16, let role = roleOf(node) else { return false }
+    if depth > 0 {
+      if let bounds = boundsOf(node) {
+        if !bounds.insetBy(dx: -2, dy: -2).contains(point) { continue }
+        if interactiveRoles.contains(role) || role == "AXWebArea" { return false }
+      } else if interactiveRoles.contains(role) || role == "AXWebArea" { return false }
     }
-    pendingPos = nil
-    moveLock.unlock()
-    setPos(w, p)
+    guard let children = childrenOf(node), visited + nodes.count + children.count <= 200 else { return false }
+    nodes.append(contentsOf: children.map { ($0, depth + 1) })
+  }
+  return valid()
+}
+
+final class Classifier: @unchecked Sendable {
+  // Confined to the classification worker.
+  private let rules = Rules()
+  private let system = AXUIElementCreateSystemWide()
+  private let options: Options
+  init(_ options: Options) {
+    self.options = options
+    AXUIElementSetMessagingTimeout(system, 0.12)
+  }
+  func target(at p: CGPoint, valid: () -> Bool) -> Target? {
+    var hit: AXUIElement?
+    guard valid(), AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &hit) == .success,
+          let hit, let window = containingWindow(hit, valid: valid), let bounds = frame(window) else { return nil }
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(window, &pid) == .success, let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+    let bundle = app.bundleIdentifier ?? "", name = app.localizedName ?? ""
+    let rule = rules.current().first {
+      (!$0.bundle.isEmpty && $0.bundle.caseInsensitiveCompare(bundle) == .orderedSame)
+        || $0.name.caseInsensitiveCompare(name) == .orderedSame
+    }
+    guard options.contains(p, in: bounds, rule: rule), valid() else { return nil }
+    var settable = DarwinBoolean(false)
+    guard AXUIElementIsAttributeSettable(window, kAXPositionAttribute as CFString, &settable) == .success, settable.boolValue,
+          attribute(window, "AXFullScreen") as? Bool != true else { return nil }
+    let chrome = bundle.hasPrefix("com.google.Chrome") || name == "Google Chrome"
+    if chrome && !chromeGap(window, point: p, valid: valid, roleOf: { attribute($0, kAXRoleAttribute) as? String },
+                           boundsOf: frame, childrenOf: children) { return nil }
+    return valid() ? Target(window: window, origin: bounds.origin, chrome: chrome) : nil
   }
 }
 
-let mask: CGEventMask =
-  (1 << CGEventType.leftMouseDown.rawValue) |
-  (1 << CGEventType.leftMouseDragged.rawValue) |
-  (1 << CGEventType.leftMouseUp.rawValue)
+@MainActor
+final class Runtime {
+  let options: Options
+  let classifier: Classifier
+  let reader = LatestWorker("macosdragfix.classify")
+  let writer = LatestWorker("macosdragfix.move")
+  let generation = Generation()
+  var gesture = Gesture<Target>()
+  var tap: CFMachPort?
 
-let cb: CGEventTapCallBack = { _, type, event, _ in
-  if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-    if let tapPort { CGEvent.tapEnable(tap: tapPort, enable: true) }
-    return nil
+  init(_ options: Options) {
+    self.options = options
+    classifier = Classifier(options)
   }
-  switch type {
-  case .leftMouseDown:
-    candidate = false; moving = false; win = nil
-    let loc = event.location
-    if !modOK(event.flags) { break }
-    guard let h = hit(loc) else { break }
-    if yieldsToApp(h) { break }                                     // control, or a label inside one
-    guard let w = climbToWindow(h), let (wp, ws) = frame(w) else { break }
-    loadConfigIfChanged()
-    let id = appIdentity(w)
-    let rule = ruleFor(id)
-    let xo = rule?.xoffset ?? xoffset
-    let yo = rule?.yoffset ?? yoffset
-    let bd = rule?.band ?? band
-    let relX = loc.x - wp.x, relY = loc.y - wp.y
-    if relY >= yo && relY <= bd
-       && relX >= xo && relX <= (ws.width - xo) {
-      let rel = CGPoint(x: relX, y: relY)
-      if rule?.exclude.contains(where: { $0.contains(rel, ws) }) == true { break }
-      if isChrome(id), chromeOccupied(w, wp, ws, bd).contains(where: { $0.contains(loc) }) { break }
-      candidate = true; win = w; winStart = wp; mouseStart = loc
-    }
-    // the down is delivered: the click reaches the app
-  case .leftMouseDragged:
-    if candidate, let w = win {
-      let loc = event.location
-      if !moving && (abs(loc.x - mouseStart.x) + abs(loc.y - mouseStart.y) > threshold) {
-        moving = true
-        AXUIElementSetMessagingTimeout(w, 1)   // don't let a stuck Chrome hold the mover for the default 6s
+  func reset() {
+    _ = generation.advance()
+    gesture = Gesture()
+  }
+  func recoverTap() {
+    reset()
+    if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+  }
+  func send(_ target: Target, _ p: CGPoint, _ id: UInt64, final: Bool) {
+    writer.submit { [generation, writer] in
+      guard generation.matches(id) else { return }
+      guard move(target.window, to: p) else {
+        DispatchQueue.main.async { if self.generation.matches(id) { self.reset() } }
+        return
       }
-      if moving {
-        requestMove(w, CGPoint(x: winStart.x + (loc.x - mouseStart.x), y: winStart.y + (loc.y - mouseStart.y)))
-        return nil
+      // Chrome can restore the original origin after receiving mouse-up.
+      // Repair only an observed return to that origin, once per release.
+      if final, target.chrome, p != target.origin, position(target.window) == p {
+        writer.queue.asyncAfter(deadline: .now() + .milliseconds(100)) {
+          guard generation.matches(id), position(target.window) == target.origin,
+                generation.matches(id) else { return }
+          _ = move(target.window, to: p)
+        }
       }
     }
-  case .leftMouseUp:
-    candidate = false; moving = false; win = nil
-  default: break
   }
-  return Unmanaged.passRetained(event)
+  func consume(_ type: CGEventType, at point: CGPoint, flags: CGEventFlags, clicks: Int64) -> Bool {
+    switch type {
+    case .tapDisabledByTimeout, .tapDisabledByUserInput:
+      recoverTap()
+    case .leftMouseDown:
+      let id = generation.advance()
+      gesture = Gesture()
+      guard flags.contains(options.flags), clicks <= 1 else { break }
+      gesture.begin(point, id: id)
+      let deadline = DispatchTime.now() + .milliseconds(220)
+      reader.submit { [generation, classifier] in
+        guard let target = classifier.target(at: point, valid: { generation.matches(id) && .now() < deadline }) else { return }
+        DispatchQueue.main.async { self.gesture.arm(target, origin: target.origin, id: id) }
+      }
+    case .leftMouseDragged:
+      if let (target, p) = gesture.drag(point) {
+        send(target, p, gesture.id, final: false)
+        return true
+      }
+    case .leftMouseUp:
+      let id = gesture.id
+      if let (target, p) = gesture.end(point) { send(target, p, id, final: true) }
+      else { reset() }
+    default: break
+    }
+    return false
+  }
+  func run() throws {
+    let mask = [CGEventType.leftMouseDown, .leftMouseDragged, .leftMouseUp].reduce(UInt64(0)) { $0 | (1 << $1.rawValue) }
+    let callback: CGEventTapCallBack = { _, type, event, context in
+      // The tap's only source is explicitly attached to the main run loop.
+      guard let context else { return Unmanaged.passUnretained(event) }
+      let runtime = Unmanaged<Runtime>.fromOpaque(context).takeUnretainedValue()
+      let point = event.location, flags = event.flags
+      let clicks = event.getIntegerValueField(.mouseEventClickState)
+      let consumed = MainActor.assumeIsolated { runtime.consume(type, at: point, flags: flags, clicks: clicks) }
+      return consumed ? nil : Unmanaged.passUnretained(event)
+    }
+    guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+            options: .defaultTap, eventsOfInterest: mask, callback: callback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
+      throw UsageError("could not create mouse event tap. Check Accessibility for this executable")
+    }
+    tap = port
+    CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
+    CGEvent.tapEnable(tap: port, enable: true)
+    let watchdog = DispatchSource.makeTimerSource(queue: .main)
+    watchdog.schedule(deadline: .now() + 2, repeating: 2)
+    watchdog.setEventHandler { [self] in
+      if let tap, !CGEvent.tapIsEnabled(tap: tap) { recoverTap() }
+    }
+    let approvalTimer = DispatchSource.makeTimerSource(queue: .main)
+    approvalTimer.schedule(deadline: .now() + 30, repeating: 30)
+    approvalTimer.setEventHandler {
+      if !BuildApproval().allows(currentBuild()) {
+        self.reset()
+        CGEvent.tapEnable(tap: port, enable: false)
+        CFRunLoopStop(CFRunLoopGetMain())
+      }
+    }
+    approvalTimer.resume()
+    watchdog.resume()
+    logMessage("active, xoffset=\(options.x) yoffset=\(options.y) band=\(options.band), config=\(configPath)")
+    withExtendedLifetime((self, watchdog, approvalTimer)) { CFRunLoopRun() }
+    watchdog.cancel()
+    approvalTimer.cancel()
+  }
 }
 
-loadConfigIfChanged()
-if CommandLine.arguments.contains("--dump-config") {
-  for r in appRules {
-    let areas = r.exclude.map { $0.name.isEmpty ? "area" : $0.name }.joined(separator: ", ")
-    print("\(r.name) bundle=\(r.bundle.isEmpty ? "-" : r.bundle) exclude=[\(areas)]")
+#if !TESTING
+do {
+  let options = try Options(Array(CommandLine.arguments.dropFirst()))
+  let build = currentBuild(), approval = BuildApproval()
+  switch options.command {
+  case "help":
+    print("""
+    macosdragfix [--xoffset/-x N] [--yoffset/-y N] [--band/-b N] [--mod/-m ctrl+cmd]
+    --enable       Approve this macOS build. Run again without options to start.
+    --status       Show build approval and Accessibility status.
+    --dump-config  Show effective per-app rules.
+    --version      Show the program version.
+    """)
+  case "version": print("macosdragfix 1.0.0")
+  case "enable":
+    try approval.enable(build)
+    print("Enabled for macOS build \(build ?? "unknown").")
+  case "status":
+    print("Current macOS build: \(build ?? "unknown")\nApproved build: \(approval.read() ?? "none")\nWorkaround: \(approval.allows(build) ? "enabled for this build" : "disabled")\nAccessibility: \(AXIsProcessTrusted() ? "granted" : "not granted")")
+  case "dump-config":
+    for rule in Rules().current() {
+      print("\(rule.name) bundle=\(rule.bundle.isEmpty ? "-" : rule.bundle) exclude=[\(rule.exclude.map(\.name).joined(separator: ", "))]")
+    }
+  default:
+    guard approval.allows(build) else {
+      logMessage("disabled for macOS build \(build ?? "unknown"). If native dragging still fails, run dragfixctl enable.")
+      exit(0)
+    }
+    // Foreground runs and the login service must never install competing taps.
+    let lockPath = approval.file.deletingLastPathComponent().appendingPathComponent("instance.lock").path
+    let descriptor = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    guard descriptor >= 0 else { throw UsageError("cannot open the instance lock") }
+    defer { close(descriptor) }
+    guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+      if errno == EWOULDBLOCK { logMessage("another copy is already running"); exit(0) }
+      throw UsageError("cannot lock the running instance")
+    }
+    if !FileManager.default.fileExists(atPath: configPath) {
+      try Data(defaultConfig.utf8).write(to: URL(fileURLWithPath: configPath), options: .withoutOverwriting)
+    }
+    if !AXIsProcessTrusted() {
+      _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+      logMessage("grant Accessibility to this binary, then run dragfixctl enable or restart the foreground process")
+      exit(0)
+    }
+    try Runtime(options).run()
   }
-  exit(0)
+} catch {
+  logMessage(String(describing: error))
+  exit(1)
 }
-if !AXIsProcessTrusted() {
-  _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
-  FileHandle.standardError.write("macosdragfix: waiting for Accessibility for this binary. Remove the old entry with −, then enable the new one. Toggling the existing switch does not update it.\n".data(using: .utf8)!)
-  while !AXIsProcessTrusted() { sleep(1) }
-}
-guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
-        options: .defaultTap, eventsOfInterest: mask, callback: cb, userInfo: nil) else {
-  FileHandle.standardError.write("macosdragfix: event tap not created after Accessibility was granted\n".data(using: .utf8)!); exit(1)
-}
-tapPort = tap
-CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0), .commonModes)
-CGEvent.tapEnable(tap: tap, enable: true)
-let modNote = modStr.isEmpty ? "none" : modStr
-FileHandle.standardError.write("macosdragfix active — xoffset=\(Int(xoffset)) yoffset=\(Int(yoffset)) band=\(Int(band)) mod=\(modNote) apps=\(appRules.count) config=\(configPath)\n".data(using: .utf8)!)
-CFRunLoopRun()
+#endif

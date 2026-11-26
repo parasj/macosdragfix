@@ -1,130 +1,80 @@
 # macosdragfix
 
-Native workaround for the window-dragging bug in the macOS 27 (Golden Gate) beta.
-On this beta, dragging a window by its title bar stops working for apps with a
-custom chrome (Electron, Chromium, and similar). `macosdragfix` moves any window
-by dragging its top band, with no modifier keys.
+Move a window by dragging the empty part of its title bar on macOS Golden Gate. This is a personal fork of [magnum/macosdragfix](https://github.com/magnum/macosdragfix). Users have reported the drag failure on the public 27.2.1 release (26B131), including in [Warp](https://github.com/warpdotdev/warp/issues/16508#issuecomment-7056125895) and [Claude Desktop](https://github.com/anthropics/claude-code/issues/102613). A narrow draggable strip at the top of a Chrome or Slack window is consistent with those reports.
 
-Run the commands below from this directory.
+**The workaround turns off when the macOS build changes.** Try dragging normally after each update. If the problem persists, one command enables the fix for that build.
 
-## Build
+## Install on Apple Silicon
 
-    swiftc -O -o macosdragfix macosdragfix.swift \
-      -framework ApplicationServices -framework CoreGraphics
-    codesign --force --sign - --identifier it.m6i.macosdragfix macosdragfix
+Download the archive and checksum file from [Releases](https://github.com/parasj/macosdragfix/releases/latest). In their download directory run:
 
-Needs the Swift toolchain (`xcode-select --install`). After a rebuild, macOS
-treats the binary as new: in System Settings > Privacy & Security > Accessibility,
-remove the old `macosdragfix` row with the minus button and enable the new one.
-Toggling the existing switch keeps the previous binary.
+```sh
+shasum -a 256 -c SHA256SUMS
+tar -xzf macosdragfix-macos-arm64.tar.gz
+cd macosdragfix-macos-arm64
+./dragfixctl install
+```
 
-## Run
+The installer runs as your user. It copies the binary and controller to `~/Library/Application Support/macosdragfix/`, records the current macOS build, and loads a per-user login agent. In **System Settings → Privacy & Security → Accessibility**, grant access to the installed `macosdragfix` executable, then run the enable command below. In the file picker use **⌘⇧G** to enter the install directory. The release uses an ad-hoc signature. If Gatekeeper or your organization's policy requires an identified developer, build locally from the reviewed source or use your organization's signing process. A binary upgrade may require removing the previous Accessibility entry and adding the replacement.
 
-Start in the background:
+```sh
+ctl="$HOME/Library/Application Support/macosdragfix/dragfixctl"
+"$ctl" status
+"$ctl" enable
+```
 
-    launchctl bootout gui/$(id -u)/it.m6i.macosdragfix 2>/dev/null; nohup ./macosdragfix >>/tmp/macosdragfix.log 2>&1 & disown
+## After a macOS update
 
-Stop:
+The first launch on a different Apple build exits before requesting Accessibility or creating an event tap. This includes point updates and beta builds. The login agent runs once at login and allows a clean exit. A running process also checks approval every 30 seconds. The binary, config, and prior approval stay on disk so you can test the new OS with the workaround off.
 
-    pkill -x macosdragfix
+- If window dragging works, leave the tool dormant, or run `"$ctl" uninstall`.
+- If dragging still fails, run `"$ctl" enable`. This records the current build and starts the agent. Reinstalling the same release also enables it.
+- To stop it yourself, run `"$ctl" disable`. `"$ctl" status` shows the current build, approved build, Accessibility status and launchd state.
+- To remove it, run `"$ctl" uninstall`. Your rules and `~/Library/Logs/macosdragfix.log` are preserved. You can remove the Accessibility entry in System Settings.
 
-The start command also unloads the login agent, so two copies are not running.
-Log: `/tmp/macosdragfix.log`. A successful start prints `macosdragfix active ...`.
+The test for an OS update is an exact build comparison. Only you can judge whether the native drag issue has been fixed on your hardware.
 
-The first launch must be allowed under Accessibility, then started again with
-the command above.
+## Drag behavior and configuration
 
-## The bug
+A session event tap watches left-button presses, drags, and releases. A worker checks the hit element and its ancestors using public Accessibility APIs. A confirmed empty title-band drag moves the window through `AXPosition`. Positions and the four-point movement threshold use logical screen points, including on scaled displays.
 
-- Environment: macOS 27.x beta (for example build `26B5112a`), Apple Silicon.
-- Symptom: windows do not move when you drag the title bar. Dragging internal
-  tabs still works, so the input is reaching the OS.
-- In the WindowServer log, on every drag attempt:
-  `[SkyLight:packages] no client initiated window drag trait gesture to activate for mouse`
-- It starts after remote or virtual input sessions (remote control, Universal
-  Control, Chrome Remote Desktop) and stays until WindowServer restarts.
-- It affects only apps that draw their own title bar: Electron/Chromium (Claude,
-  Cursor, 1Password, Chrome, Spotify, ...). Native apps (Safari, Finder,
-  System Settings, Terminal) are unaffected.
+Clicks, double-clicks, reported controls, resize margins and full-screen windows stay with the application. Chrome's tab-strip check measures controls at the time of the press. A slow or incomplete check yields to the app, as does a gesture that crosses the movement threshold before classification finishes. On a slow app, briefly holding the press before dragging can help. Electron apps can expose incomplete control information. Add an exclusion for any custom control that the app fails to identify. The tool has no independent window snapping.
 
-References: Apple Developer Forums thread 834488; Chromium issue 564169077.
+On first approved launch, the tool creates `~/.macosdragfix.yml`. Keep the bundled example or edit the file. App names or bundle IDs select rules. The file supports the original limited YAML syntax, including `xoffset`, `yoffset`, `band`, and named `exclude` rectangles. Changes apply on the next press. For example:
 
-## How it works
+```yaml
+"1Password":
+  bundle: com.1password.1password
+  exclude:
+    - name: search
+      x: 248
+      y: 0
+      right: 8
+      height: 48
+```
 
-An event tap (`CGEventTap`) watches the mouse. When you press and drag inside a
-window's title band, `macosdragfix` updates the window position through the
-Accessibility API (`AXPosition`). That path skips the broken gesture, so the
-window moves even where native drag is stuck. A plain click is passed through
-to the app. Over buttons, tabs, and text fields the tool stays out of the way.
+`x` and `y` are relative to the window's top-left. Provide `width` and `height`, or leave an inset from the opposite edge with `right` and `bottom`.
 
-In Chrome the top band is the tab bar. Each tab, the new-tab button, and the
-traffic lights are read from the live accessibility frames, so the empty gap
-that moves the window grows and shrinks with the number of tabs.
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `-x`, `--xoffset` | 10 | Side margins reserved for resizing |
+| `-y`, `--yoffset` | 8 | Top margin reserved for resizing |
+| `-b`, `--band` | 34 | Lower boundary of the draggable band |
+| `-m`, `--mod` | none | Required keys, such as `ctrl+cmd` |
 
-## Options
+CLI options override `MACOSDRAGFIX_XOFFSET`, `MACOSDRAGFIX_YOFFSET`, `MACOSDRAGFIX_BAND`, and `MACOSDRAGFIX_MOD`. Use per-app rules to tune the login service. `macosdragfix --dump-config` lists the effective exclusions.
 
-    macosdragfix [--xoffset N] [--yoffset N] [--band N] [--mod ctrl+cmd]
+## Build and test
 
-| option        | short | default | meaning                                     |
-|---------------|-------|---------|---------------------------------------------|
-| `--xoffset N` | `-x`  | 10      | px to keep clear on the left and right      |
-| `--yoffset N` | `-y`  | 8       | px to keep clear from the top edge          |
-| `--band N`    | `-b`  | 34      | height of the title band from the top edge  |
-| `--mod M`     | `-m`  | none    | require a modifier, for example `ctrl+cmd`  |
+On an Apple Silicon Mac with Xcode or Command Line Tools providing Swift 6:
 
-Environment fallback: `MACOSDRAGFIX_XOFFSET`, `MACOSDRAGFIX_YOFFSET`,
-`MACOSDRAGFIX_BAND`, `MACOSDRAGFIX_MOD`.
+```sh
+make package
+./build/macosdragfix --status
+```
 
-### Active drag zone
+This produces the same archive layout as CI. Run `./dragfixctl install` from the checkout to install your build. For foreground debugging, stop the login agent with `dragfixctl disable`, run `./build/macosdragfix --enable`, then `./build/macosdragfix`. Press Control-C to stop it. Grant Accessibility to the executable you actually run.
 
-Relative to the window's top-left corner:
+`make test` runs gesture, stale-work, Chrome hit-testing, configuration, OS approval and installer regressions without installing a service or requesting Accessibility. GitHub Actions builds pull requests and pushes to main. A pushed `vX.Y.Z` tag matching the executable's version runs the same tests, checks the unpacked archive, then publishes it with SHA-256 checksums.
 
-- horizontal: from `xoffset` to `width - xoffset` (corners and side edges stay free for resize)
-- vertical: from `yoffset` to `band` (the top strip stays free for resize)
-
-### Per-app exclusions
-
-`~/.macosdragfix.yml` is created on first launch. The app name is a top-level
-key. An exclusion is a rectangle in window points; a click there is left to the
-app. `right` and `bottom` measure from the opposite edges. `band`, `xoffset`,
-and `yoffset` override the globals for that app. Edits apply on the next click.
-
-Buttons, text fields, and tabs that Accessibility exposes are left to the app
-even when they are not listed. Chrome tabs are measured from the live tab
-frames. 1Password's search bar is an exclusion in the file, because it often
-is not exposed as a text field.
-
-### Tuning
-
-- It acts on the top band of every window. On native apps it still moves the
-  window through AX, and drag events are consumed only while the window is moving.
-- Electron apps expose a sparse AX tree, so control detection is imperfect.
-  Raise `band` when the draggable content starts lower.
-- A 4 px threshold: a plain click always reaches the app. Only a real drag moves
-  the window.
-
-## Start at login
-
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/it.m6i.macosdragfix.plist
-
-Stop: `launchctl bootout gui/$(id -u)/it.m6i.macosdragfix`
-
-To set options at login, add them to the `ProgramArguments` array in
-`it.m6i.macosdragfix.plist`. The background command above is the one that
-keeps working after an ad-hoc rebuild; the login agent often does not receive
-the Accessibility grant for the new binary.
-
-## Uninstall
-
-    launchctl bootout gui/$(id -u)/it.m6i.macosdragfix 2>/dev/null
-    pkill -x macosdragfix
-    rm -f ~/Library/LaunchAgents/it.m6i.macosdragfix.plist ~/bin/macosdragfix
-    # then remove the entry in Settings > Privacy & Security > Accessibility
-
-## Notes
-
-- This is a workaround for a beta bug. The real fix is a corrected build from
-  Apple, or leaving the beta program.
-- Related tools on this system: `wm-fix` (reset WindowManager/surface without
-  logging out), `gfx-reset` (GPU surface reset). Logging out is still the full
-  WindowServer reset.
+For a physical acceptance test, drag Chrome and Slack by an empty title-bar area on both displays. Check tab reordering, toolbar buttons, text selection, double-click zoom, corner resize and a quick release followed by a different window drag. Verify the window ends at the pointer and stays there. Confirm that `dragfixctl disable` restores native handling.
