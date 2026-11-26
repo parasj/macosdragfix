@@ -2,6 +2,7 @@ SHELL := /bin/bash
 SWIFTFLAGS := -swift-version 6 -O -target arm64-apple-macos15.0 -module-cache-path build/modules
 PRODUCT := build/macosdragfix
 PACKAGE := macosdragfix-macos-arm64
+PACKAGE_FILES := macosdragfix dragfixctl README.md it.m6i.macosdragfix.plist
 
 .PHONY: all test package
 all: $(PRODUCT)
@@ -26,5 +27,5 @@ test: $(PRODUCT) build/tests
 package: test
 	mkdir -p build/$(PACKAGE)
 	cp $(PRODUCT) dragfixctl README.md it.m6i.macosdragfix.plist build/$(PACKAGE)/
-	cd build && COPYFILE_DISABLE=1 tar -czf $(PACKAGE).tar.gz $(PACKAGE)
+	cd build && COPYFILE_DISABLE=1 tar -czf $(PACKAGE).tar.gz $(addprefix $(PACKAGE)/,$(PACKAGE_FILES))
 	cd build && shasum -a 256 $(PACKAGE).tar.gz > SHA256SUMS

@@ -37,10 +37,10 @@ for flag in [["-x"], ["-y","-1"], ["--band","nan"], ["-m","typo"], ["--unknown"]
   check((try? Options(flag, env: [:])) == nil, "invalid option accepted")
 }
 let bounds = CGRect(x: -900, y: -20, width: 800, height: 600)
-check(opts.contains(CGPoint(x: -810, y: 5), in: bounds, rule: rules.first), "empty title band")
-check(!opts.contains(CGPoint(x: -899, y: 5), in: bounds, rule: nil), "resize corner")
-check(!opts.contains(CGPoint(x: -800, y: -15), in: bounds, rule: nil), "top resize edge")
-check(!opts.contains(CGPoint(x: -600, y: 5), in: bounds, rule: rules.first), "1Password exclusion")
+check(opts.exclusion(at: CGPoint(x: -810, y: 5), in: bounds, rule: rules.first) == nil, "empty title band")
+check(opts.exclusion(at: CGPoint(x: -899, y: 5), in: bounds, rule: nil) != nil, "resize corner")
+check(opts.exclusion(at: CGPoint(x: -800, y: -15), in: bounds, rule: nil) != nil, "top resize edge")
+check(opts.exclusion(at: CGPoint(x: -600, y: 5), in: bounds, rule: rules.first) != nil, "1Password exclusion")
 func titleHit(_ roles: [String]) -> Int? {
   containingWindow(0, valid: { true }) { index in
     (roles[index], "", index + 1 < roles.count ? index + 1 : nil)
@@ -50,18 +50,41 @@ check(titleHit(["AXGroup", "AXWebArea", "AXWindow"]) == 2, "Electron web title b
 check(titleHit(["AXStaticText", "AXButton", "AXWebArea", "AXWindow"]) == nil, "label inside toolbar button")
 check(titleHit(["AXStaticText", "AXGroup"]) == nil, "unresolved ancestry")
 
-func scan(_ point: CGPoint, nodes: [Int]? = [1], tabBounds: CGRect? = CGRect(x: 0, y: 0, width: 150, height: 30),
-          valid: Bool = true) -> Bool {
-  chromeGap(0, point: point, valid: { valid }, roleOf: { $0 == 0 ? "AXWindow" : "AXRadioButton" },
-            boundsOf: { _ in tabBounds }, childrenOf: { $0 == 0 ? nodes : [] })
+func scan(_ point: CGPoint, nodes: [Int]? = [1], role: String = "AXRadioButton", subrole: String = "",
+          tabBounds: CGRect? = CGRect(x: 0, y: 0, width: 150, height: 30), valid: Bool = true) -> ChromeZone {
+  chromeZone(0, point: point, valid: { valid },
+             inspect: { _ in ChromeNode(role: role, subrole: subrole, bounds: tabBounds) },
+             childrenOf: { node, _ in node == 0 ? nodes : [] })
 }
 let gap = CGPoint(x: 180, y: 20)
-check(scan(gap), "empty Chrome tab-strip gap")
-check(!scan(CGPoint(x: 70, y: 20)), "tab owns its drag")
-check(!scan(gap, tabBounds: nil), "unmeasured control")
-check(!scan(gap, nodes: nil), "failed AX read")
-check(!scan(gap, nodes: Array(repeating: 1, count: 201)), "scan budget")
-check(!scan(gap, valid: false), "expired query")
+check(scan(gap) == .gap, "empty Chrome tab-strip gap")
+check(scan(CGPoint(x: 70, y: 20)) == .control, "tab owns its drag")
+check(scan(CGPoint(x: 70, y: 20), role: "AXGroup", subrole: "AXTabButton") == .control, "tab identified by subrole")
+check(scan(gap, tabBounds: nil) == .unknown, "unmeasured control")
+check(scan(gap, nodes: nil) == .unknown, "failed AX read")
+check(scan(gap, nodes: Array(repeating: 1, count: 200)) == .unknown, "scan budget includes root")
+check(scan(gap, valid: false) == .unknown, "expired query")
+var reads = 0
+let tabs = Array(1...100)
+let wideStrip = chromeZone(0, point: gap, valid: { true }, inspect: { _ in
+  reads += 1
+  return ChromeNode(role: "AXRadioButton", subrole: "", bounds: CGRect(x: 0, y: 0, width: 100, height: 30))
+}, childrenOf: { node, capacity in
+  check(node == 0 && capacity == 199, "pruned tabs should need no child query")
+  return tabs
+})
+check(wideStrip == .gap && reads == tabs.count, "one metadata batch per tab")
+var missingSubrole = AXError.attributeUnsupported, timedOut = AXError.cannotComplete
+check(decodedSubrole(AXValueCreate(.axError, &missingSubrole)!) == "", "optional subrole is absent")
+check(decodedSubrole(AXValueCreate(.axError, &timedOut)!) == nil, "failed role lookup must yield to app")
+let ordinary = try Options([], env: [:])
+check(!ordinary.admitsPress(flags: .maskControl, clicks: 1), "native Control-click menu")
+check(opts.admitsPress(flags: [.maskControl, .maskCommand], clicks: 1), "explicit Control modifier")
+check(!ordinary.admitsPress(flags: [], clicks: 2), "double click zoom")
+let disabled = parseConfig("Finder:\n  enabled: false").first
+check(disabled?.enabled == false && ordinary.exclusion(at: CGPoint(x: -800, y: 0), in: bounds, rule: disabled) != nil,
+      "per-app opt-out")
+check(rules.first?.enabled == true, "legacy rules stay enabled")
 
 let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 let approval = BuildApproval(directory: directory)

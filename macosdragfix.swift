@@ -27,6 +27,7 @@ struct ExcludeArea {
 struct AppRule {
   var name: String
   var bundle = ""
+  var enabled = true
   var xoffset: CGFloat?
   var yoffset: CGFloat?
   var band: CGFloat?
@@ -106,6 +107,8 @@ func parseConfig(_ text: String) -> [AppRule] {
       inExclude = false
       switch k {
       case "bundle": apps[i].bundle = unquote(v)
+      case "enabled":
+        if let enabled = Bool(v.lowercased()) { apps[i].enabled = enabled }
       case "xoffset": if let n = Double(v), n.isFinite, n >= 0 { apps[i].xoffset = CGFloat(n) }
       case "yoffset": if let n = Double(v), n.isFinite, n >= 0 { apps[i].yoffset = CGFloat(n) }
       case "band": if let n = Double(v), n.isFinite, n >= 0 { apps[i].band = CGFloat(n) }
@@ -172,7 +175,7 @@ struct Options {
     while let arg = it.next() {
       if let key = names[arg], let value = it.next() {
         values[key] = value
-      } else if ["--enable", "--status", "--dump-config", "--help", "--version"].contains(arg), command == "run" {
+      } else if ["--enable", "--status", "--dump-config", "--help", "--version", "--probe"].contains(arg), command == "run" {
         command = String(arg.dropFirst(2))
       } else {
         throw UsageError("unknown or incomplete option \(arg) (try --help)")
@@ -200,12 +203,23 @@ struct Options {
     }
   }
 
-  func contains(_ point: CGPoint, in frame: CGRect, rule: AppRule?) -> Bool {
+  func admitsPress(flags pressed: CGEventFlags, clicks: Int64) -> Bool {
+    // Control-click opens a contextual menu unless Control was explicitly configured.
+    clicks <= 1 && pressed.contains(flags) && (!pressed.contains(.maskControl) || flags.contains(.maskControl))
+  }
+
+  func exclusion(at point: CGPoint, in frame: CGRect, rule: AppRule?) -> String? {
+    if rule?.enabled == false { return "disabled by the per-app rule" }
     let dx = point.x - frame.minX, dy = point.y - frame.minY
     let edge = rule?.xoffset ?? x
-    return dx >= edge && dx <= frame.width - edge && dy >= (rule?.yoffset ?? y)
-      && dy <= min(frame.height, rule?.band ?? band)
-      && !(rule?.exclude.contains { $0.contains(CGPoint(x: dx, y: dy), frame.size) } ?? false)
+    let top = rule?.yoffset ?? y, bottom = min(frame.height, rule?.band ?? band)
+    guard dx >= edge && dx <= frame.width - edge && dy >= top && dy <= bottom else {
+      return "outside the title band or inside the resize margin (x=\(dx), y=\(dy), band=\(top)…\(bottom))"
+    }
+    if let area = rule?.exclude.first(where: { $0.contains(CGPoint(x: dx, y: dy), frame.size) }) {
+      return "inside exclusion '\(area.name.isEmpty ? "unnamed" : area.name)'"
+    }
+    return nil
   }
 }
 
@@ -317,8 +331,15 @@ private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
   return value
 }
 
-private func geometry<T>(_ element: AXUIElement, _ name: String, _ type: AXValueType, _ initial: T) -> T? {
-  guard let value = attribute(element, name), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+private func attributes(_ element: AXUIElement, _ names: [String]) -> [AnyObject]? {
+  var results: CFArray?
+  guard AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &results) == .success,
+        let values = results as? [AnyObject], values.count == names.count else { return nil }
+  return values
+}
+
+private func geometry<T>(_ value: CFTypeRef?, _ type: AXValueType, _ initial: T) -> T? {
+  guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
   let ax = value as! AXValue
   var result = initial
   guard AXValueGetType(ax) == type,
@@ -326,11 +347,23 @@ private func geometry<T>(_ element: AXUIElement, _ name: String, _ type: AXValue
   return result
 }
 
-private func position(_ w: AXUIElement) -> CGPoint? {
-  geometry(w, kAXPositionAttribute, .cgPoint, CGPoint.zero)
+// An optional AX attribute can be genuinely absent, or it can have failed
+// partway through a batch. Only an absent value may use a default.
+private func absent(_ value: CFTypeRef) -> Bool {
+  if CFGetTypeID(value) == CFNullGetTypeID() { return true }
+  let error = geometry(value, .axError, AXError.success)
+  return error == .attributeUnsupported || error == .noValue
 }
-private func frame(_ e: AXUIElement) -> CGRect? {
-  guard let p = position(e), let s = geometry(e, kAXSizeAttribute, .cgSize, CGSize.zero),
+
+private func decodedSubrole(_ value: CFTypeRef) -> String? {
+  (value as? String) ?? (absent(value) ? "" : nil)
+}
+
+private func position(_ w: AXUIElement) -> CGPoint? {
+  geometry(attribute(w, kAXPositionAttribute), .cgPoint, CGPoint.zero)
+}
+private func rectangle(_ point: CFTypeRef, _ size: CFTypeRef) -> CGRect? {
+  guard let p = geometry(point, .cgPoint, CGPoint.zero), let s = geometry(size, .cgSize, CGSize.zero),
         p.x.isFinite, p.y.isFinite, s.width.isFinite, s.height.isFinite, s.width > 0, s.height > 0 else { return nil }
   return CGRect(origin: p, size: s)
 }
@@ -351,14 +384,12 @@ struct Target: @unchecked Sendable {
 
 private func ancestry(_ element: AXUIElement) -> (String, String, AXUIElement?)? {
   // One IPC per ancestor matters when the user starts moving immediately.
-  var results: CFArray?
-  let names = [kAXRoleAttribute, kAXSubroleAttribute, kAXParentAttribute] as CFArray
-  guard AXUIElementCopyMultipleAttributeValues(element, names, [], &results) == .success,
-        let values = results as? [AnyObject], values.count == 3, let role = values[0] as? String else { return nil }
+  guard let values = attributes(element, [kAXRoleAttribute, kAXSubroleAttribute, kAXParentAttribute]),
+        let role = values[0] as? String, let subrole = decodedSubrole(values[1]) else { return nil }
   let parent: AXUIElement?
   if CFGetTypeID(values[2]) == AXUIElementGetTypeID() { parent = (values[2] as! AXUIElement) }
   else { parent = nil }
-  return (role, values[1] as? String ?? "", parent)
+  return (role, subrole, parent)
 }
 
 func containingWindow<Node>(_ start: Node, valid: () -> Bool, ancestryOf: (Node) -> (String, String, Node?)?) -> Node? {
@@ -377,32 +408,72 @@ func containingWindow<Node>(_ start: Node, valid: () -> Bool, ancestryOf: (Node)
 
 // Scan only branches that could contain this pointer. No geometry survives
 // a click, a tab layout change, a display change, or a switch of windows.
-private func children(_ node: AXUIElement) -> [AXUIElement]? {
-  var raw: CFTypeRef?
-  let error = AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &raw)
+private func children(_ node: AXUIElement, limit: Int) -> [AXUIElement]? {
+  var raw: CFArray?
+  // Ask for one extra child to distinguish a complete list from a truncated one.
+  let error = AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, 0, limit + 1, &raw)
   if error == .noValue || error == .attributeUnsupported { return [] }
+  if error == .illegalArgument {
+    // Some providers reject index zero on an empty child array.
+    var count = 0
+    if AXUIElementGetAttributeValueCount(node, kAXChildrenAttribute as CFString, &count) == .success, count == 0 {
+      return []
+    }
+  }
   guard error == .success else { return nil }
   return raw as? [AXUIElement]
 }
 
-func chromeGap<Node>(_ window: Node, point: CGPoint, valid: () -> Bool,
-                     roleOf: (Node) -> String?, boundsOf: (Node) -> CGRect?,
-                     childrenOf: (Node) -> [Node]?) -> Bool {
+struct ChromeNode {
+  let role: String
+  let subrole: String
+  let bounds: CGRect?
+
+  init(role: String, subrole: String, bounds: CGRect?) {
+    self.role = role
+    self.subrole = subrole
+    self.bounds = bounds
+  }
+  init?(_ node: AXUIElement) {
+    guard let values = attributes(node, [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute]),
+          let role = values[0] as? String, let subrole = decodedSubrole(values[1]) else { return nil }
+    self.init(role: role, subrole: subrole, bounds: rectangle(values[2], values[3]))
+  }
+}
+
+enum ChromeZone { case gap, control, unknown }
+
+func chromeZone<Node>(_ window: Node, point: CGPoint, valid: () -> Bool,
+                      inspect: (Node) -> ChromeNode?, childrenOf: (Node, Int) -> [Node]?) -> ChromeZone {
   var nodes = [(window, 0)]
-  var visited = 0
+  var remaining = 200
   while let (node, depth) = nodes.popLast() {
-    visited += 1
-    guard valid(), visited <= 200, depth <= 16, let role = roleOf(node) else { return false }
+    guard valid(), depth <= 16 else { return .unknown }
+    remaining -= 1
     if depth > 0 {
-      if let bounds = boundsOf(node) {
-        if !bounds.insetBy(dx: -2, dy: -2).contains(point) { continue }
-        if interactiveRoles.contains(role) || role == "AXWebArea" { return false }
-      } else if interactiveRoles.contains(role) || role == "AXWebArea" { return false }
+      guard let info = inspect(node) else { return .unknown }
+      if let bounds = info.bounds, !bounds.insetBy(dx: -2, dy: -2).contains(point) { continue }
+      if interactiveRoles.contains(info.role) || interactiveRoles.contains(info.subrole) || info.role == "AXWebArea" {
+        return info.bounds == nil ? .unknown : .control
+      }
     }
-    guard let children = childrenOf(node), visited + nodes.count + children.count <= 200 else { return false }
+    let capacity = remaining - nodes.count
+    guard valid(), let children = childrenOf(node, capacity), children.count <= capacity else { return .unknown }
     nodes.append(contentsOf: children.map { ($0, depth + 1) })
   }
-  return valid()
+  return valid() ? .gap : .unknown
+}
+
+enum HitDecision {
+  case draggable(Target)
+  case native(String)
+
+  var explanation: String {
+    switch self {
+    case .draggable: return "Eligible title band"
+    case .native(let reason): return "Native handling: " + reason
+    }
+  }
 }
 
 final class Classifier: @unchecked Sendable {
@@ -414,25 +485,43 @@ final class Classifier: @unchecked Sendable {
     self.options = options
     AXUIElementSetMessagingTimeout(system, 0.12)
   }
-  func target(at p: CGPoint, valid: () -> Bool) -> Target? {
+  static let budget = DispatchTimeInterval.milliseconds(220)
+
+  func classify(at p: CGPoint, valid: () -> Bool) -> HitDecision {
     var hit: AXUIElement?
     guard valid(), AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &hit) == .success,
-          let hit, let window = containingWindow(hit, valid: valid, ancestryOf: ancestry), let bounds = frame(window) else { return nil }
+          let hit else { return .native("no accessible element at the pointer") }
+    guard let window = containingWindow(hit, valid: valid, ancestryOf: ancestry) else {
+      return .native("interactive control or incomplete window ancestry")
+    }
     var pid: pid_t = 0
-    guard AXUIElementGetPid(window, &pid) == .success, let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+    guard AXUIElementGetPid(window, &pid) == .success, let app = NSRunningApplication(processIdentifier: pid) else {
+      return .native("could not identify the owning app")
+    }
     let bundle = app.bundleIdentifier ?? "", name = app.localizedName ?? ""
     let rule = rules.current().first {
       (!$0.bundle.isEmpty && $0.bundle.caseInsensitiveCompare(bundle) == .orderedSame)
         || $0.name.caseInsensitiveCompare(name) == .orderedSame
     }
-    guard options.contains(p, in: bounds, rule: rule), valid() else { return nil }
+    guard valid(), let values = attributes(window, [kAXPositionAttribute, kAXSizeAttribute, "AXFullScreen"]),
+          let bounds = rectangle(values[0], values[1]) else { return .native("unavailable window geometry") }
+    if let reason = options.exclusion(at: p, in: bounds, rule: rule) { return .native(reason) }
+    if let fullScreen = values[2] as? Bool {
+      if fullScreen { return .native("full-screen window") }
+    } else if !absent(values[2]) { return .native("could not check full-screen state") }
     var settable = DarwinBoolean(false)
-    guard AXUIElementIsAttributeSettable(window, kAXPositionAttribute as CFString, &settable) == .success, settable.boolValue,
-          attribute(window, "AXFullScreen") as? Bool != true else { return nil }
-    let chrome = bundle.hasPrefix("com.google.Chrome") || name == "Google Chrome"
-    if chrome && !chromeGap(window, point: p, valid: valid, roleOf: { attribute($0, kAXRoleAttribute) as? String },
-                           boundsOf: frame, childrenOf: children) { return nil }
-    return valid() ? Target(window: window, origin: bounds.origin, chrome: chrome) : nil
+    guard valid(), AXUIElementIsAttributeSettable(window, kAXPositionAttribute as CFString, &settable) == .success,
+          settable.boolValue else { return .native("window position is unavailable or read-only") }
+    let chrome = bundle == "com.google.Chrome" || bundle.hasPrefix("com.google.Chrome.") || name == "Google Chrome"
+    if chrome {
+      switch chromeZone(window, point: p, valid: valid, inspect: ChromeNode.init, childrenOf: children) {
+      case .control: return .native("Chrome control or page content")
+      case .unknown: return .native("incomplete Chrome accessibility scan")
+      case .gap: break
+      }
+    }
+    guard valid() else { return .native("classification expired") }
+    return .draggable(Target(window: window, origin: bounds.origin, chrome: chrome))
   }
 }
 
@@ -483,12 +572,14 @@ final class Runtime {
     case .leftMouseDown:
       let id = generation.advance()
       gesture = Gesture()
-      guard flags.contains(options.flags), clicks <= 1 else { break }
+      guard options.admitsPress(flags: flags, clicks: clicks) else { break }
       gesture.begin(point, id: id)
-      let deadline = DispatchTime.now() + .milliseconds(220)
+      let deadline = DispatchTime.now() + Classifier.budget
       reader.submit { [generation, classifier] in
-        guard let target = classifier.target(at: point, valid: { generation.matches(id) && .now() < deadline }) else { return }
-        DispatchQueue.main.async { self.gesture.arm(target, origin: target.origin, id: id) }
+        guard case .draggable(let target) = classifier.classify(at: point, valid: { generation.matches(id) && .now() < deadline }) else { return }
+        DispatchQueue.main.async {
+          if .now() < deadline { self.gesture.arm(target, origin: target.origin, id: id) }
+        }
       }
     case .leftMouseDragged:
       if let (target, p) = gesture.drag(point) {
@@ -555,10 +646,23 @@ do {
     macosdragfix [--xoffset/-x N] [--yoffset/-y N] [--band/-b N] [--mod/-m ctrl+cmd]
     --enable       Approve this macOS build. Run again without options to start.
     --status       Show build approval and Accessibility status.
+    --probe        After three seconds, explain the title-band hit test at the pointer.
     --dump-config  Show effective per-app rules.
     --version      Show the program version.
     """)
-  case "version": print("macosdragfix 1.0.0")
+  case "version": print("macosdragfix 1.1.0")
+  case "probe":
+    guard AXIsProcessTrusted() else { throw UsageError("probe requires existing Accessibility access for this executable") }
+    logMessage("Place the pointer over the spot to inspect. Sampling in three seconds.")
+    Thread.sleep(forTimeInterval: 3)
+    guard let point = CGEvent(source: nil)?.location else { throw UsageError("cannot sample pointer location") }
+    let classifier = Classifier(options)
+    let start = DispatchTime.now(), deadline = start + Classifier.budget
+    let decision = classifier.classify(at: point, valid: { .now() < deadline })
+    let end = DispatchTime.now()
+    let ms = Double(end.uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+    let reason = end < deadline ? decision.explanation : "Native handling: classification exceeded 220 ms"
+    print(String(format: "%@ (%.1f ms)", reason, ms))
   case "enable":
     try approval.enable(build)
     print("Enabled for macOS build \(build ?? "unknown").")
@@ -566,7 +670,7 @@ do {
     print("Current macOS build: \(build ?? "unknown")\nApproved build: \(approval.read() ?? "none")\nWorkaround: \(approval.allows(build) ? "enabled for this build" : "disabled")\nAccessibility: \(AXIsProcessTrusted() ? "granted" : "not granted")")
   case "dump-config":
     for rule in Rules().current() {
-      print("\(rule.name) bundle=\(rule.bundle.isEmpty ? "-" : rule.bundle) exclude=[\(rule.exclude.map(\.name).joined(separator: ", "))]")
+      print("\(rule.name) bundle=\(rule.bundle.isEmpty ? "-" : rule.bundle) exclude=[\(rule.exclude.map(\.name).joined(separator: ", "))]\(rule.enabled ? "" : " disabled")")
     }
   default:
     guard approval.allows(build) else {

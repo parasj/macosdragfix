@@ -40,6 +40,8 @@ A session event tap watches left-button presses, drags, and releases. A worker c
 
 Clicks, double-clicks, reported controls, resize margins and full-screen windows stay with the application. Chrome's tab-strip check measures controls at the time of the press. A slow or incomplete check yields to the app, as does a gesture that crosses the movement threshold before classification finishes. On a slow app, briefly holding the press before dragging can help. Electron apps can expose incomplete control information. Add an exclusion for any custom control that the app fails to identify. The tool has no independent window snapping.
 
+To investigate one spot, run `"$ctl" probe` and hover over it within three seconds. The installed executable uses its existing Accessibility grant to run the same hit test as a press. It reports eligibility, the reason when a spot is excluded, and the elapsed time. The probe works while the workaround is disabled and leaves window positions and build approval untouched. It samples the title band only. The live drag also depends on the modifier keys and how soon you move the pointer.
+
 On first approved launch, the tool creates `~/.macosdragfix.yml`. Keep the bundled example or edit the file. App names or bundle IDs select rules. The file supports the original limited YAML syntax, including `xoffset`, `yoffset`, `band`, and named `exclude` rectangles. Changes apply on the next press. For example:
 
 ```yaml
@@ -55,12 +57,22 @@ On first approved launch, the tool creates `~/.macosdragfix.yml`. Keep the bundl
 
 `x` and `y` are relative to the window's top-left. Provide `width` and `height`, or leave an inset from the opposite edge with `right` and `bottom`.
 
+To leave an app entirely under native window handling, add a rule like this:
+
+```yaml
+"Finder":
+  bundle: com.apple.finder
+  enabled: false
+```
+
+Existing rules default to enabled.
+
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `-x`, `--xoffset` | 10 | Side margins reserved for resizing |
 | `-y`, `--yoffset` | 8 | Top margin reserved for resizing |
 | `-b`, `--band` | 34 | Lower boundary of the draggable band |
-| `-m`, `--mod` | none | Required keys, such as `ctrl+cmd` |
+| `-m`, `--mod` | none | Required keys, such as `ctrl+cmd`. Control-click stays available for contextual menus unless Control is explicitly requested. |
 
 CLI options override `MACOSDRAGFIX_XOFFSET`, `MACOSDRAGFIX_YOFFSET`, `MACOSDRAGFIX_BAND`, and `MACOSDRAGFIX_MOD`. Use per-app rules to tune the login service. `macosdragfix --dump-config` lists the effective exclusions.
 

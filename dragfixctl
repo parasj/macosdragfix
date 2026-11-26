@@ -51,11 +51,15 @@ case "${1:-help}" in
     "$bin" --enable
     start_agent
     ;;
+  probe)
+    [[ -x "$bin" ]] || { echo "Run dragfixctl install first." >&2; exit 1; }
+    exec "$bin" --probe
+    ;;
   status)
     [[ -x "$bin" ]] || { echo "Not installed"; exit 0; }
     "$bin" --status
     if state="$(launchctl print "$domain/$label" 2>/dev/null)"; then
-      awk '/^[[:space:]]*state = / { print "Login agent: " $3; exit }' <<<"$state"
+      awk '/^[[:space:]]*state = / { sub(/^[[:space:]]*state = /, ""); print "Login agent: " $0; exit }' <<<"$state"
     else
       echo "Login agent: unloaded"
     fi
@@ -76,7 +80,7 @@ case "${1:-help}" in
     fi
     ;;
   help|--help|-h)
-    echo "Usage: dragfixctl install|enable|status|disable|uninstall"
+    echo "Usage: dragfixctl install|enable|status|probe|disable|uninstall"
     ;;
   *) echo "Unknown command: $1" >&2; exit 2 ;;
 esac

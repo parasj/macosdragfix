@@ -13,13 +13,14 @@ cat > "$tmp/package/macosdragfix" <<'STUB'
 case "$1" in
   --enable) echo test-build > "$HOME/Library/Application Support/macosdragfix/enabled-build" ;;
   --status) echo "test status" ;;
+  --probe) echo "probe only" ;;
   *) exit 2 ;;
 esac
 STUB
 cat > "$tmp/tools/launchctl" <<'STUB'
 #!/bin/bash
 case "$1" in
-  print) [[ -f "$HOME/loaded" ]] && echo "state = running" ;;
+  print) [[ -f "$HOME/loaded" ]] && echo "state = ${TEST_AGENT_STATE:-running}" ;;
   bootstrap) test -f "$3" && touch "$HOME/loaded" ;;
   kickstart) test -f "$HOME/loaded" ;;
   bootout) rm "$HOME/loaded" ;;
@@ -43,6 +44,9 @@ plist="$HOME/Library/LaunchAgents/it.m6i.macosdragfix.plist"
 "$dir/dragfixctl" enable
 [[ -f "$HOME/loaded" && -s "$dir/enabled-build" ]]
 "$dir/dragfixctl" status | grep -q "Login agent: running"
+TEST_AGENT_STATE="not running" "$dir/dragfixctl" status | grep -qx "Login agent: not running"
+"$dir/dragfixctl" disable
+[[ "$("$dir/dragfixctl" probe)" == "probe only" && ! -e "$dir/enabled-build" && ! -e "$HOME/loaded" ]]
 touch "$HOME/.macosdragfix.yml"
 "$dir/dragfixctl" uninstall
 "$ctl" uninstall
