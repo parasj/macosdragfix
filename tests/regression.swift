@@ -41,6 +41,15 @@ check(opts.contains(CGPoint(x: -810, y: 5), in: bounds, rule: rules.first), "emp
 check(!opts.contains(CGPoint(x: -899, y: 5), in: bounds, rule: nil), "resize corner")
 check(!opts.contains(CGPoint(x: -800, y: -15), in: bounds, rule: nil), "top resize edge")
 check(!opts.contains(CGPoint(x: -600, y: 5), in: bounds, rule: rules.first), "1Password exclusion")
+func titleHit(_ roles: [String]) -> Int? {
+  containingWindow(0, valid: { true }) { index in
+    (roles[index], "", index + 1 < roles.count ? index + 1 : nil)
+  }
+}
+check(titleHit(["AXGroup", "AXWebArea", "AXWindow"]) == 2, "Electron web title bar")
+check(titleHit(["AXStaticText", "AXButton", "AXWebArea", "AXWindow"]) == nil, "label inside toolbar button")
+check(titleHit(["AXStaticText", "AXGroup"]) == nil, "unresolved ancestry")
+
 func scan(_ point: CGPoint, nodes: [Int]? = [1], tabBounds: CGRect? = CGRect(x: 0, y: 0, width: 150, height: 30),
           valid: Bool = true) -> Bool {
   chromeGap(0, point: point, valid: { valid }, roleOf: { $0 == 0 ? "AXWindow" : "AXRadioButton" },

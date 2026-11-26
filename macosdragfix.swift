@@ -349,23 +349,28 @@ struct Target: @unchecked Sendable {
   let chrome: Bool
 }
 
-private func rolePair(_ element: AXUIElement) -> (String, String)? {
+private func ancestry(_ element: AXUIElement) -> (String, String, AXUIElement?)? {
+  // One IPC per ancestor matters when the user starts moving immediately.
   var results: CFArray?
-  let names = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
+  let names = [kAXRoleAttribute, kAXSubroleAttribute, kAXParentAttribute] as CFArray
   guard AXUIElementCopyMultipleAttributeValues(element, names, [], &results) == .success,
-        let values = results as? [AnyObject], values.count == 2, let role = values[0] as? String else { return nil }
-  return (role, values[1] as? String ?? "")
+        let values = results as? [AnyObject], values.count == 3, let role = values[0] as? String else { return nil }
+  let parent: AXUIElement?
+  if CFGetTypeID(values[2]) == AXUIElementGetTypeID() { parent = (values[2] as! AXUIElement) }
+  else { parent = nil }
+  return (role, values[1] as? String ?? "", parent)
 }
 
-private func containingWindow(_ start: AXUIElement, valid: () -> Bool) -> AXUIElement? {
+func containingWindow<Node>(_ start: Node, valid: () -> Bool, ancestryOf: (Node) -> (String, String, Node?)?) -> Node? {
   var node = start
   for _ in 0..<24 {
-    guard valid(), let (role, subrole) = rolePair(node),
-          !interactiveRoles.contains(role), !interactiveRoles.contains(subrole),
-          role != "AXWebArea" else { return nil }
+    guard valid(), let (role, subrole, parent) = ancestryOf(node),
+          !interactiveRoles.contains(role), !interactiveRoles.contains(subrole) else { return nil }
     if role == kAXWindowRole { return node }
-    guard let p = attribute(node, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { return nil }
-    node = p as! AXUIElement
+    // Electron can put the entire title bar in an AXWebArea. Keep walking to
+    // the window so empty headers work and controls nested inside still win.
+    guard let parent else { return nil }
+    node = parent
   }
   return nil
 }
@@ -412,7 +417,7 @@ final class Classifier: @unchecked Sendable {
   func target(at p: CGPoint, valid: () -> Bool) -> Target? {
     var hit: AXUIElement?
     guard valid(), AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &hit) == .success,
-          let hit, let window = containingWindow(hit, valid: valid), let bounds = frame(window) else { return nil }
+          let hit, let window = containingWindow(hit, valid: valid, ancestryOf: ancestry), let bounds = frame(window) else { return nil }
     var pid: pid_t = 0
     guard AXUIElementGetPid(window, &pid) == .success, let app = NSRunningApplication(processIdentifier: pid) else { return nil }
     let bundle = app.bundleIdentifier ?? "", name = app.localizedName ?? ""
