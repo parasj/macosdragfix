@@ -34,6 +34,7 @@ ctl="$tmp/package/dragfixctl"
 dir="$HOME/Library/Application Support/macosdragfix"
 plist="$HOME/Library/LaunchAgents/it.m6i.macosdragfix.plist"
 "$ctl" install
+[[ "$(plutil -extract ProgramArguments raw "$plist")" == 1 ]]
 [[ "$(plutil -extract ProgramArguments.0 raw "$plist")" == "$dir/macosdragfix" ]]
 [[ "$(plutil -extract StandardErrorPath raw "$plist")" == "$HOME/Library/Logs/macosdragfix.log" ]]
 [[ "$(plutil -extract RunAtLoad raw "$plist")" == true ]]

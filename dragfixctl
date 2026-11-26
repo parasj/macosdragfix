@@ -35,7 +35,8 @@ case "${1:-help}" in
     install -m 755 "$source_bin" "$stage/macosdragfix"
     install -m 755 "$here/dragfixctl" "$stage/dragfixctl"
     cp "$here/$label.plist" "$stage/agent.plist"
-    plutil -replace ProgramArguments.0 -string "$bin" "$stage/agent.plist"
+    plutil -replace ProgramArguments -xml '<array/>' "$stage/agent.plist"
+    plutil -insert ProgramArguments.0 -string "$bin" "$stage/agent.plist"
     plutil -replace StandardErrorPath -string "$log" "$stage/agent.plist"
     plutil -lint "$stage/agent.plist"
     stop_agent

@@ -86,6 +86,30 @@ check(disabled?.enabled == false && ordinary.exclusion(at: CGPoint(x: -800, y: 0
       "per-app opt-out")
 check(rules.first?.enabled == true, "legacy rules stay enabled")
 
+// Trace a horizontal release on a scaled display. Slack can undo the move
+// before the writer reads back its final AXPosition assignment.
+let initialFrame = CGRect(x: -400, y: 32, width: 900, height: 700)
+let drop = CGPoint(x: -230.5, y: 32)
+let droppedFrame = CGRect(origin: drop, size: initialFrame.size)
+check(ReleaseRecovery.applies(to: "com.tinyspeck.slackmacgap", isChrome: false), "Slack release recovery")
+check(!ReleaseRecovery.applies(to: "com.apple.finder", isChrome: false), "native windows retain placement")
+let earlyReset = ReleaseRecovery(start: initialFrame)
+earlyReset.observeWrite(to: drop, actual: droppedFrame.offsetBy(dx: 0.5, dy: 0))
+earlyReset.observeWrite(to: drop, actual: initialFrame)
+check(earlyReset.shouldRepair(drop: drop, actual: initialFrame), "observed Slack move reset on release")
+check(!earlyReset.shouldRepair(drop: drop, actual: initialFrame), "repair only once")
+let lateReset = ReleaseRecovery(start: initialFrame)
+check(!lateReset.shouldRepair(drop: drop, actual: droppedFrame), "stable drop")
+check(lateReset.shouldRepair(drop: drop, actual: initialFrame), "late return to start")
+for other in [initialFrame.insetBy(dx: 10, dy: 0), initialFrame.offsetBy(dx: 30, dy: 0)] {
+  let snapped = ReleaseRecovery(start: initialFrame)
+  snapped.observeWrite(to: drop, actual: droppedFrame)
+  check(!snapped.shouldRepair(drop: drop, actual: other), "respect new placement")
+  check(!snapped.shouldRepair(drop: drop, actual: initialFrame), "stop after unrelated layout")
+}
+let refused = ReleaseRecovery(start: initialFrame)
+check(!refused.shouldRepair(drop: drop, actual: initialFrame), "unobserved movement must stay native")
+
 let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 let approval = BuildApproval(directory: directory)
 defer { try? FileManager.default.removeItem(at: directory) }

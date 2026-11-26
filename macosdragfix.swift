@@ -325,12 +325,6 @@ struct Gesture<Window> {
   }
 }
 
-private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
-  var value: CFTypeRef?
-  guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
-  return value
-}
-
 private func attributes(_ element: AXUIElement, _ names: [String]) -> [AnyObject]? {
   var results: CFArray?
   guard AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &results) == .success,
@@ -359,8 +353,9 @@ private func decodedSubrole(_ value: CFTypeRef) -> String? {
   (value as? String) ?? (absent(value) ? "" : nil)
 }
 
-private func position(_ w: AXUIElement) -> CGPoint? {
-  geometry(attribute(w, kAXPositionAttribute), .cgPoint, CGPoint.zero)
+private func windowFrame(_ w: AXUIElement) -> CGRect? {
+  guard let values = attributes(w, [kAXPositionAttribute, kAXSizeAttribute]) else { return nil }
+  return rectangle(values[0], values[1])
 }
 private func rectangle(_ point: CFTypeRef, _ size: CFTypeRef) -> CGRect? {
   guard let p = geometry(point, .cgPoint, CGPoint.zero), let s = geometry(size, .cgSize, CGSize.zero),
@@ -374,12 +369,49 @@ private func move(_ w: AXUIElement, to point: CGPoint) -> Bool {
   return AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, value) == .success
 }
 
-// AX references may be passed between workers. Each individual write is
-// serialized by the mover and all other stored properties are immutable.
+// One tracker per press. All mutation and AX readback occur on the serial
+// writer. Compare in logical points to allow rounding on scaled displays.
+final class ReleaseRecovery: @unchecked Sendable {
+  private let start: CGRect
+  private(set) var witnessedMove = false
+  private(set) var finished = false
+  private(set) var sampledDrag = false
+
+  init(start: CGRect) { self.start = start }
+  static func applies(to bundle: String, isChrome: Bool) -> Bool {
+    isChrome || bundle == "com.tinyspeck.slackmacgap"
+  }
+  private func near(_ a: CGPoint, _ b: CGPoint) -> Bool {
+    abs(a.x - b.x) <= 1 && abs(a.y - b.y) <= 1
+  }
+  private func originalSize(_ frame: CGRect) -> Bool {
+    abs(frame.width - start.width) <= 1 && abs(frame.height - start.height) <= 1
+  }
+  func observeWrite(to requested: CGPoint, actual: CGRect?) {
+    sampledDrag = true
+    if let actual, originalSize(actual), !near(requested, start.origin), near(actual.origin, requested) {
+      witnessedMove = true
+    }
+  }
+  func shouldRepair(drop: CGPoint, actual: CGRect?) -> Bool {
+    guard !finished else { return false }
+    guard let actual, originalSize(actual), !near(drop, start.origin) else {
+      finished = true
+      return false
+    }
+    if near(actual.origin, drop) {
+      witnessedMove = true
+      return false
+    }
+    finished = true
+    return witnessedMove && near(actual.origin, start.origin)
+  }
+}
+
 struct Target: @unchecked Sendable {
   let window: AXUIElement
   let origin: CGPoint
-  let chrome: Bool
+  let recovery: ReleaseRecovery?
 }
 
 private func ancestry(_ element: AXUIElement) -> (String, String, AXUIElement?)? {
@@ -521,7 +553,8 @@ final class Classifier: @unchecked Sendable {
       }
     }
     guard valid() else { return .native("classification expired") }
-    return .draggable(Target(window: window, origin: bounds.origin, chrome: chrome))
+    let recovery = ReleaseRecovery.applies(to: bundle, isChrome: chrome) ? ReleaseRecovery(start: bounds) : nil
+    return .draggable(Target(window: window, origin: bounds.origin, recovery: recovery))
   }
 }
 
@@ -548,19 +581,28 @@ final class Runtime {
     if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
   }
   func send(_ target: Target, _ p: CGPoint, _ id: UInt64, final: Bool) {
+    let submitted = DispatchTime.now()
     writer.submit { [generation, writer] in
       guard generation.matches(id) else { return }
       guard move(target.window, to: p) else {
         DispatchQueue.main.async { if self.generation.matches(id) { self.reset() } }
         return
       }
-      // Chrome can restore the original origin after receiving mouse-up.
-      // Repair only an observed return to that origin, once per release.
-      if final, target.chrome, p != target.origin, position(target.window) == p {
-        writer.queue.asyncAfter(deadline: .now() + .milliseconds(100)) {
-          guard generation.matches(id), position(target.window) == target.origin,
-                generation.matches(id) else { return }
-          _ = move(target.window, to: p)
+      guard let recovery = target.recovery, generation.matches(id) else { return }
+      // A reset can beat the first post-release read. Take one sample during
+      // the drag so that a real move is still distinguishable from a refused one.
+      if !recovery.sampledDrag || final {
+        recovery.observeWrite(to: p, actual: windowFrame(target.window))
+      }
+      guard final else { return }
+      for delay in [40, 120, 240] {
+        writer.queue.asyncAfter(deadline: submitted + .milliseconds(delay)) {
+          guard generation.matches(id), !recovery.finished, .now() < submitted + .milliseconds(350) else { return }
+          let observed = windowFrame(target.window)
+          if recovery.shouldRepair(drop: p, actual: observed), generation.matches(id),
+             .now() < submitted + .milliseconds(350) {
+            _ = move(target.window, to: p)
+          }
         }
       }
     }
@@ -650,7 +692,7 @@ do {
     --dump-config  Show effective per-app rules.
     --version      Show the program version.
     """)
-  case "version": print("macosdragfix 1.1.0")
+  case "version": print("macosdragfix 1.1.1")
   case "probe":
     guard AXIsProcessTrusted() else { throw UsageError("probe requires existing Accessibility access for this executable") }
     logMessage("Place the pointer over the spot to inspect. Sampling in three seconds.")
